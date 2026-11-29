@@ -668,6 +668,7 @@
 	},
 	"apiErrors": {
 		"networkUnreachable": "Network error: Unable to connect to the server",
+		"savedNotApplied": "Your change was saved, but this server has not loaded it yet. Refresh the page, then edit and save it again if the change is missing.",
 		"unexpected": "An unexpected error occurred",
 		"requestTimeout": "Request timeout",
 		"network": "Network error"
