@@ -15,11 +15,14 @@ type HealthHandler struct {
 	config *lib.Config
 }
 
-// NewHealthHandler creates a new health handler instance.
-func NewHealthHandler(config *lib.Config) *HealthHandler {
+// NewHealthHandler creates a new health handler instance. config is required.
+func NewHealthHandler(config *lib.Config) (*HealthHandler, error) {
+	if config == nil {
+		return nil, MissingDependency("health", "config")
+	}
 	return &HealthHandler{
 		config: config,
-	}
+	}, nil
 }
 
 // RegisterRoutes registers the health-related routes.

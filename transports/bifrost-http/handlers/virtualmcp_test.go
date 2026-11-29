@@ -40,7 +40,7 @@ func TestValidateToolSpecs_NamesAClientByID(t *testing.T) {
 	manager := mcp.NewMCPManager(context.Background(), schemas.MCPConfig{}, mcpClientsAccount{clients: []*schemas.MCPClientConfig{alpha}}, nil, &mockLogger{}, nil)
 	require.NoError(t, manager.AddClient(context.Background(), alpha.ID))
 	client.SetMCPManager(manager)
-	h := &VirtualMCPHandler{client: client, logger: &mockLogger{}}
+	h := &VirtualMCPHandler{client: client, logger: &mockLogger{}, governanceManager: pricingOverrideTestGovernanceManager{}}
 
 	assert.Equal(t, "", h.validateToolSpecs([]configstoreTables.MCPToolSpec{{MCPClientID: "client-alpha", ToolNames: []string{"echo"}}}))
 	assert.Equal(t, "invalid MCP client IDs: alpha", h.validateToolSpecs([]configstoreTables.MCPToolSpec{{MCPClientID: "alpha", ToolNames: []string{"echo"}}}))
@@ -78,7 +78,7 @@ func TestListVirtualMCPs_FiltersByMCPClientID(t *testing.T) {
 			Name: name, Enabled: true, ParsedTools: []configstoreTables.MCPToolSpec{{MCPClientID: "other", ToolNames: []string{"*"}}},
 		}))
 	}
-	h := &VirtualMCPHandler{store: &lib.Config{ConfigStore: store}, logger: &mockLogger{}}
+	h := &VirtualMCPHandler{store: &lib.Config{ConfigStore: store}, logger: &mockLogger{}, governanceManager: pricingOverrideTestGovernanceManager{}}
 
 	list := func(query string) map[string]any {
 		t.Helper()

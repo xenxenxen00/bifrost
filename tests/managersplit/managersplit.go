@@ -6,6 +6,17 @@
 // It is a module of its own under tests/, with no dependencies, so any module can run the same
 // rule over its own tree.
 //
+// It also reports a handler constructor (an exported New...Handler function) whose last result is
+// not an error: a constructor refuses a missing required dependency, so a server wired without it
+// logs the fault at boot. It reports a nil comparison, in a method of a type a constructor builds,
+// on a field the constructor fills from a dependency it refuses when nil: the constructor
+// guarantees the field, so the check is dead. A dependency counts as refused when the constructor
+// returns from an if whose condition compares it, or a field of it, to nil. It reports a field a
+// constructor fills from one of its parameters that no method reads: the parameter only widens the
+// constructor. And it reports a server site that builds a sign-in handler other than through
+// CreateSignInHandler, or another handler through it: a sign-in handler's constructor error stops
+// boot, every other one is logged and boot goes on. These checks have no allowlist.
+//
 // It is a syntax check. It sees the config store through a selector or variable named
 // ConfigStore or configStore, or a local variable assigned from one; the configuration type
 // through a selector or variable named Config; and the live store through one named LiveStore or a
@@ -74,6 +85,362 @@ func ParseDir(dir string) ([]*ast.File, error) {
 		files = append(files, file)
 	}
 	return files, nil
+}
+
+// ConstructorsWithoutError returns the names of the exported functions in files named New...Handler
+// whose last result is not error, sorted. Methods are not constructors and are skipped.
+func ConstructorsWithoutError(files []*ast.File) []string {
+	var out []string
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || !fn.Name.IsExported() {
+				continue
+			}
+			name := fn.Name.Name
+			if !strings.HasPrefix(name, "New") || !strings.HasSuffix(name, "Handler") {
+				continue
+			}
+			if !returnsError(fn.Type) {
+				out = append(out, name)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// RequiredNilChecks returns, sorted, each nil comparison in a method of a type a handler
+// constructor builds on a field that constructor fills from a dependency it refuses when nil, as
+// "Type.method: recv.field". A nested dependency the constructor refuses (store.LiveStore) is
+// matched by its path under the field.
+func RequiredNilChecks(files []*ast.File) []string {
+	required := map[string]map[string]bool{}
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || fn.Body == nil || !strings.HasPrefix(fn.Name.Name, "New") || !strings.HasSuffix(fn.Name.Name, "Handler") {
+				continue
+			}
+			for typ, fields := range refusedFields(fn) {
+				if required[typ] == nil {
+					required[typ] = map[string]bool{}
+				}
+				for field := range fields {
+					required[typ][field] = true
+				}
+			}
+		}
+	}
+	var out []string
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv == nil || fn.Body == nil || len(fn.Recv.List[0].Names) == 0 {
+				continue
+			}
+			fields := required[recvType(fn)]
+			recv := fn.Recv.List[0].Names[0].Name
+			if len(fields) == 0 {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				cmp, ok := n.(*ast.BinaryExpr)
+				if !ok || (cmp.Op != token.EQL && cmp.Op != token.NEQ) {
+					return true
+				}
+				for _, side := range [][2]ast.Expr{{cmp.X, cmp.Y}, {cmp.Y, cmp.X}} {
+					path := selectorPath(side[0])
+					if isIdent(side[1], "nil") && strings.HasPrefix(path, recv+".") && fields[strings.TrimPrefix(path, recv+".")] {
+						out = append(out, funcName(fn)+": "+path)
+					}
+				}
+				return true
+			})
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// UnreadDependencies returns, sorted, each field an exported New...Handler function fills straight
+// from one of its parameters, in a composite literal, that no method of the literal's type reads,
+// as "NewXHandler: Type.field". A method of a struct that embeds the type, directly or through
+// another embedded struct, counts as the type's own; any selector of the field's name in such a
+// method counts as a read.
+func UnreadDependencies(files []*ast.File) []string {
+	embedders := map[string][]string{}
+	reads := map[string]map[string]bool{}
+	type stored struct{ ctor, typ, field string }
+	var fills []stored
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			switch d := decl.(type) {
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					ts, ok := spec.(*ast.TypeSpec)
+					if !ok {
+						continue
+					}
+					st, ok := ts.Type.(*ast.StructType)
+					if !ok {
+						continue
+					}
+					for _, field := range st.Fields.List {
+						if len(field.Names) > 0 {
+							continue
+						}
+						t := field.Type
+						if star, ok := t.(*ast.StarExpr); ok {
+							t = star.X
+						}
+						if id, ok := t.(*ast.Ident); ok {
+							embedders[id.Name] = append(embedders[id.Name], ts.Name.Name)
+						}
+					}
+				}
+			case *ast.FuncDecl:
+				if d.Body == nil {
+					continue
+				}
+				if d.Recv != nil {
+					typ := recvType(d)
+					if reads[typ] == nil {
+						reads[typ] = map[string]bool{}
+					}
+					ast.Inspect(d.Body, func(n ast.Node) bool {
+						if sel, ok := n.(*ast.SelectorExpr); ok {
+							reads[typ][sel.Sel.Name] = true
+						}
+						return true
+					})
+					continue
+				}
+				name := d.Name.Name
+				if !d.Name.IsExported() || !strings.HasPrefix(name, "New") || !strings.HasSuffix(name, "Handler") {
+					continue
+				}
+				params := map[string]bool{}
+				for _, field := range d.Type.Params.List {
+					for _, id := range field.Names {
+						params[id.Name] = true
+					}
+				}
+				ast.Inspect(d.Body, func(n ast.Node) bool {
+					lit, ok := n.(*ast.CompositeLit)
+					if !ok {
+						return true
+					}
+					typ, ok := lit.Type.(*ast.Ident)
+					if !ok {
+						return true
+					}
+					for _, elt := range lit.Elts {
+						kv, ok := elt.(*ast.KeyValueExpr)
+						if !ok {
+							continue
+						}
+						key, keyOK := kv.Key.(*ast.Ident)
+						value, valueOK := kv.Value.(*ast.Ident)
+						if keyOK && valueOK && params[value.Name] {
+							fills = append(fills, stored{name, typ.Name, key.Name})
+						}
+					}
+					return true
+				})
+			}
+		}
+	}
+	var read func(typ, field string, seen map[string]bool) bool
+	read = func(typ, field string, seen map[string]bool) bool {
+		if seen[typ] {
+			return false
+		}
+		seen[typ] = true
+		if reads[typ][field] {
+			return true
+		}
+		for _, outer := range embedders[typ] {
+			if read(outer, field, seen) {
+				return true
+			}
+		}
+		return false
+	}
+	var out []string
+	for _, f := range fills {
+		if !read(f.typ, f.field, map[string]bool{}) {
+			out = append(out, f.ctor+": "+f.typ+"."+f.field)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// SignInHandlerSites returns, sorted, each server site that breaks the sign-in boot rule: a call to
+// a constructor named in signIn whose results do not go straight into CreateSignInHandler, a
+// CreateSignInHandler call whose constructor signIn does not name, and a name in signIn that no
+// CreateSignInHandler call builds. A sign-in handler serves dashboard sign-in, so its constructor
+// error stops boot; every other handler's is logged by CreateHandler and boot goes on.
+func SignInHandlerSites(files []*ast.File, signIn map[string]bool) []string {
+	wrapped := map[*ast.CallExpr]bool{}
+	built := map[string]bool{}
+	var out []string
+	for _, file := range files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || callName(call) != "CreateSignInHandler" || len(call.Args) != 1 {
+				return true
+			}
+			inner, ok := call.Args[0].(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			wrapped[inner] = true
+			name := callName(inner)
+			built[name] = true
+			if !signIn[name] {
+				out = append(out, name+": built through CreateSignInHandler but not a sign-in handler; build it through CreateHandler")
+			}
+			return true
+		})
+	}
+	for _, file := range files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || wrapped[call] || !signIn[callName(call)] {
+				return true
+			}
+			out = append(out, callName(call)+": a sign-in handler built without CreateSignInHandler; its constructor error must stop boot")
+			return true
+		})
+	}
+	for name := range signIn {
+		if !built[name] {
+			out = append(out, name+": no CreateSignInHandler call builds this sign-in handler")
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// callName returns the name a call's function ends in, past any type arguments.
+func callName(call *ast.CallExpr) string {
+	fun := call.Fun
+	switch e := fun.(type) {
+	case *ast.IndexExpr:
+		fun = e.X
+	case *ast.IndexListExpr:
+		fun = e.X
+	}
+	return lastName(fun)
+}
+
+// refusedFields returns, by the type a constructor builds, the fields it fills from a dependency it
+// refuses when nil, each with the path of a refused field of that dependency under it.
+func refusedFields(fn *ast.FuncDecl) map[string]map[string]bool {
+	params := map[string]bool{}
+	for _, field := range fn.Type.Params.List {
+		for _, name := range field.Names {
+			params[name.Name] = true
+		}
+	}
+	var refused []string
+	for _, stmt := range fn.Body.List {
+		ifStmt, ok := stmt.(*ast.IfStmt)
+		if !ok || ifStmt.Init != nil || ifStmt.Else != nil || len(ifStmt.Body.List) == 0 {
+			continue
+		}
+		if _, returns := ifStmt.Body.List[0].(*ast.ReturnStmt); !returns {
+			continue
+		}
+		for _, path := range nilComparisons(ifStmt.Cond) {
+			if root, _, _ := strings.Cut(path, "."); params[root] {
+				refused = append(refused, path)
+			}
+		}
+	}
+	filled := map[string][][2]string{}
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		lit, ok := n.(*ast.CompositeLit)
+		if !ok {
+			return true
+		}
+		typ, ok := lit.Type.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		for _, elt := range lit.Elts {
+			kv, ok := elt.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			key, keyOK := kv.Key.(*ast.Ident)
+			value, valueOK := kv.Value.(*ast.Ident)
+			if keyOK && valueOK && params[value.Name] {
+				filled[value.Name] = append(filled[value.Name], [2]string{typ.Name, key.Name})
+			}
+		}
+		return true
+	})
+	out := map[string]map[string]bool{}
+	for _, path := range refused {
+		root, rest, nested := strings.Cut(path, ".")
+		for _, target := range filled[root] {
+			field := target[1]
+			if nested {
+				field += "." + rest
+			}
+			if out[target[0]] == nil {
+				out[target[0]] = map[string]bool{}
+			}
+			out[target[0]][field] = true
+		}
+	}
+	return out
+}
+
+// nilComparisons returns the selector paths cond compares equal to nil, through ||.
+func nilComparisons(cond ast.Expr) []string {
+	switch e := cond.(type) {
+	case *ast.ParenExpr:
+		return nilComparisons(e.X)
+	case *ast.BinaryExpr:
+		if e.Op == token.LOR {
+			return append(nilComparisons(e.X), nilComparisons(e.Y)...)
+		}
+		if e.Op == token.EQL {
+			if isIdent(e.Y, "nil") {
+				if path := selectorPath(e.X); path != "" {
+					return []string{path}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// selectorPath renders an identifier or a chain of field selectors on one (a.b.c), and "" for
+// anything else.
+func selectorPath(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e.Name
+	case *ast.SelectorExpr:
+		if base := selectorPath(e.X); base != "" {
+			return base + "." + e.Sel.Name
+		}
+	}
+	return ""
+}
+
+// returnsError reports whether a function type's last result is the predeclared error type.
+func returnsError(fn *ast.FuncType) bool {
+	if fn.Results == nil || len(fn.Results.List) == 0 {
+		return false
+	}
+	last := fn.Results.List[len(fn.Results.List)-1]
+	return isIdent(last.Type, "error")
 }
 
 // ManagerMethods returns the method names of every interface type in files whose name ends in

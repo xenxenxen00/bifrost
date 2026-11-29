@@ -113,6 +113,162 @@ func (o *Other) Direct() error { return o.Config.ConfigStore.DeleteThing(ctx, id
 	}
 }
 
+// TestConstructorsWithoutErrorReportsAConstructorWithoutAnErrorResult checks an exported
+// New...Handler function is reported when its last result is not error, including one with no
+// result, and is not reported when its last result is error, named or not; an unexported function,
+// a method and a function not named New...Handler are skipped.
+func TestConstructorsWithoutErrorReportsAConstructorWithoutAnErrorResult(t *testing.T) {
+	files := parseSource(t, `package p
+func NewAHandler() (*A, error) { return nil, nil }
+func NewBHandler() *B { return nil }
+func NewCHandler() {}
+func NewDHandler() (*D, bool) { return nil, false }
+func NewEHandler() (h *E, err error) { return }
+func newFHandler() *F { return nil }
+func (x *X) NewGHandler() *G { return nil }
+func NewThing() *T { return nil }
+func NewHHandler() (*H, myerror) { return nil, nil }
+`)
+	got := ConstructorsWithoutError(files)
+	want := []string{"NewBHandler", "NewCHandler", "NewDHandler", "NewHHandler"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// TestRepositoryHandlerConstructorsReturnAnError fails on an exported New...Handler function in the
+// handlers package whose last result is not error. Every handler constructor returns its error and
+// refuses a missing required dependency, so the server logs a wiring fault at boot and goes on
+// without that handler's routes.
+func TestRepositoryHandlerConstructorsReturnAnError(t *testing.T) {
+	files, err := ParseDir(filepath.Join("..", "..", "transports", "bifrost-http", "handlers"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range ConstructorsWithoutError(files) {
+		t.Errorf("handler constructor without an error result: %s; return (handler, error) and refuse a missing required dependency", name)
+	}
+}
+
+// TestRequiredNilChecksReportsACheckOnARefusedDependency checks a nil comparison in a method is
+// reported when it is on a field the type's constructor fills from a dependency it refuses when
+// nil, directly or as a refused field of that dependency, either way round and through ||; and is
+// not reported for a dependency the constructor accepts as nil, a field of a refused dependency the
+// constructor does not refuse, the receiver itself, or a method of another type.
+func TestRequiredNilChecksReportsACheckOnARefusedDependency(t *testing.T) {
+	files := parseSource(t, `package p
+func NewAHandler(manager M, store *Config, optional O) (*AHandler, error) {
+	if manager == nil {
+		return nil, errMissing("a", "manager")
+	}
+	if store == nil || store.LiveStore == nil {
+		return nil, errMissing("a", "store")
+	}
+	return &AHandler{manager: manager, store: store, optional: optional, inner: &inner{store: store}}, nil
+}
+func (h *AHandler) one() bool { return h.manager == nil }
+func (h *AHandler) two() bool { return nil != h.store || h.store.LiveStore != nil }
+func (h *AHandler) kept() bool { return h == nil || h.optional == nil || h.store.ConfigStore == nil }
+func (g *inner) three() bool { return g.store == nil }
+func (o *Other) four() bool { return o.manager == nil }
+`)
+	got := RequiredNilChecks(files)
+	want := []string{"AHandler.one: h.manager", "AHandler.two: h.store", "AHandler.two: h.store.LiveStore", "inner.three: g.store"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// TestRepositoryHandlerMethodsHoldNoNilCheckOnARequiredDependency fails on a nil comparison, in a
+// handler method, on a dependency the handler's constructor refuses when nil: the constructor
+// guarantees it, so the check is dead. A dependency absent in some modes is accepted as nil by its
+// constructor, which keeps its check out of this rule.
+func TestRepositoryHandlerMethodsHoldNoNilCheckOnARequiredDependency(t *testing.T) {
+	files, err := ParseDir(filepath.Join("..", "..", "transports", "bifrost-http", "handlers"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, check := range RequiredNilChecks(files) {
+		t.Errorf("nil check on a dependency the constructor requires: %s; remove it, the constructor refuses a nil one", check)
+	}
+}
+
+// TestUnreadDependenciesReportsAFieldNoMethodReads checks a field a handler constructor fills
+// straight from a parameter is reported when no method of the built type reads it, and is not
+// reported when a method of the type, or of a struct embedding it, reads it, when the value is not
+// a bare parameter, or when the function is not an exported New...Handler.
+func TestUnreadDependenciesReportsAFieldNoMethodReads(t *testing.T) {
+	files := parseSource(t, `package p
+type AHandler struct{ ctx C; store S; logger L; resolver R; derived D }
+type endpoint struct{ *AHandler }
+func NewAHandler(ctx C, store S, logger L, resolver R) (*AHandler, error) {
+	return &AHandler{ctx: ctx, store: store, logger: logger, resolver: resolver, derived: build(store)}, nil
+}
+func (h *AHandler) one() { h.store.Get() }
+func (e *endpoint) two() { e.resolver.Resolve() }
+func newBHandler(x X) (*B, error) { return &B{x: x}, nil }
+func (o *Other) three() { o.logger.Info() }
+`)
+	got := UnreadDependencies(files)
+	want := []string{"NewAHandler: AHandler.ctx", "NewAHandler: AHandler.logger"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// TestRepositoryHandlerConstructorsStoreNoUnreadDependency fails on a field a handler constructor
+// fills from one of its parameters that no handler method reads: the parameter and the field go.
+func TestRepositoryHandlerConstructorsStoreNoUnreadDependency(t *testing.T) {
+	files, err := ParseDir(filepath.Join("..", "..", "transports", "bifrost-http", "handlers"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range UnreadDependencies(files) {
+		t.Errorf("handler constructor stores a dependency no method reads: %s; drop the parameter and the field", field)
+	}
+}
+
+// TestSignInHandlerSitesReportsTheBootRule checks a sign-in constructor built through CreateHandler
+// or called bare is reported, a sign-in constructor built through CreateSignInHandler, plain or
+// through a package selector, is not, any other constructor built through CreateSignInHandler is
+// reported, and a sign-in constructor nothing builds is reported.
+func TestSignInHandlerSitesReportsTheBootRule(t *testing.T) {
+	files := parseSource(t, `package p
+func wire() {
+	CreateSignInHandler(handlers.NewSessionHandler(store))
+	server.CreateSignInHandler(NewIdentityHandler(store))
+	CreateHandler(NewIdentityHandler(store))
+	NewIdentityHandler(store)
+	CreateSignInHandler(handlers.NewPromptsHandler(store))
+	CreateHandler(handlers.NewConfigHandler(store))
+}
+`)
+	got := SignInHandlerSites(files, map[string]bool{"NewSessionHandler": true, "NewIdentityHandler": true, "NewMissingHandler": true})
+	want := []string{
+		"NewIdentityHandler: a sign-in handler built without CreateSignInHandler; its constructor error must stop boot",
+		"NewIdentityHandler: a sign-in handler built without CreateSignInHandler; its constructor error must stop boot",
+		"NewMissingHandler: no CreateSignInHandler call builds this sign-in handler",
+		"NewPromptsHandler: built through CreateSignInHandler but not a sign-in handler; build it through CreateHandler",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// TestRepositorySignInHandlersStopBoot fails when the server builds a sign-in handler, one whose
+// routes the sign-in page reads to choose how to sign in or that start a dashboard session, other
+// than through CreateSignInHandler, or another handler through it. A node without its sign-in
+// handler comes up healthy with no way to sign in, so that constructor's error stops boot.
+func TestRepositorySignInHandlersStopBoot(t *testing.T) {
+	files, err := ParseDir(filepath.Join("..", "..", "transports", "bifrost-http", "server"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, site := range SignInHandlerSites(files, map[string]bool{"NewSessionHandler": true}) {
+		t.Errorf("sign-in handler boot rule: %s", site)
+	}
+}
+
 // TestCompareNamesUnlistedAndStaleEntries checks the allowlist is exact: a finding it does not
 // name and an entry that names nothing are both reported, and an entry needs a group and a reason.
 func TestCompareNamesUnlistedAndStaleEntries(t *testing.T) {

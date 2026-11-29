@@ -31,9 +31,12 @@ type OAuth2DiscoveryHandler struct {
 	extensions OAuth2Extensions
 }
 
-// NewOAuth2DiscoveryHandler creates a new discovery handler.
-func NewOAuth2DiscoveryHandler(store *lib.Config) *OAuth2DiscoveryHandler {
-	return &OAuth2DiscoveryHandler{store: store}
+// NewOAuth2DiscoveryHandler creates a new discovery handler. store is required.
+func NewOAuth2DiscoveryHandler(store *lib.Config) (*OAuth2DiscoveryHandler, error) {
+	if store == nil {
+		return nil, MissingDependency("oauth2 discovery", "store")
+	}
+	return &OAuth2DiscoveryHandler{store: store}, nil
 }
 
 // RegisterRoutes wires all well-known discovery routes. Routes are always

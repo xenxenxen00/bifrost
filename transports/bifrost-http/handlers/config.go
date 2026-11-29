@@ -115,14 +115,23 @@ type ConfigHandler struct {
 	saveMu        sync.Mutex // Serializes updateConfig from snapshot through publication
 }
 
-// NewConfigHandler creates a new handler for configuration management.
-// It requires the Bifrost client, a logger, and the config store.
-func NewConfigHandler(manager ConfigManager, pluginManager PluginManager, store *lib.Config) *ConfigHandler {
+// NewConfigHandler creates a new handler for configuration management. manager, pluginManager
+// and store are required.
+func NewConfigHandler(manager ConfigManager, pluginManager PluginManager, store *lib.Config) (*ConfigHandler, error) {
+	if manager == nil {
+		return nil, MissingDependency("config", "manager")
+	}
+	if pluginManager == nil {
+		return nil, MissingDependency("config", "pluginManager")
+	}
+	if store == nil {
+		return nil, MissingDependency("config", "store")
+	}
 	return &ConfigHandler{
 		manager:       manager,
 		pluginManager: pluginManager,
 		store:         store,
-	}
+	}, nil
 }
 
 // RegisterRoutes registers the configuration-related routes.

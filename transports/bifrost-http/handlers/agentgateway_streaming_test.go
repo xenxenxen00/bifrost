@@ -109,7 +109,8 @@ func TestAgentGatewaySSEStreamsIncrementallyOverFastHTTPRoute(t *testing.T) {
 	_, err = manager.Create(context.Background(), agent.CreateRequest{Name: "stream-fixture", AgentCardURL: upstream.URL + a2asrv.WellKnownAgentCardPath})
 	require.NoError(t, err)
 
-	h := NewAgentGatewayHandler(manager, nil, config, nil)
+	h, err := NewAgentGatewayHandler(manager, localAgentManager{runtime: manager}, config, pricingOverrideTestGovernanceManager{})
+	require.NoError(t, err)
 	r := router.New()
 	h.RegisterProtocolRoutes(r, AgentGatewayAuthenticationMiddleware(config, &agentAuthCache{store: store}, nil))
 	server := &fasthttp.Server{Handler: r.Handler}
